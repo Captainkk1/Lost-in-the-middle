@@ -5,3 +5,20 @@ __pycache__/
 results/*
 !results/.gitkeep
 *.zip
+
+# Generated outputs
+outputs/
+
+# Temporary Office files
+~$*
+
+# Local environment
+.env
+.env.*
+*.pyc
+
+# OS and IDE files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
