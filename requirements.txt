@@ -1,0 +1,7 @@
+requests>=2.32
+openpyxl>=3.1.5,<4
+PyYAML>=6
+transformers==5.1.0
+accelerate>=1.2,<2
+torch>=2.4
+matplotlib>=3.8

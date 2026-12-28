@@ -1,0 +1,7 @@
+__pycache__/
+.venv/
+.cache/
+.ipynb_checkpoints/
+results/*
+!results/.gitkeep
+*.zip
