@@ -10,7 +10,8 @@
 # 1. Loads the original paper's data (NaturalQuestions-Open, 10/20/30 documents per question).
 # 2. Checks the data (same questions in every file, gold document at the stated position).
 # 3. Builds prompts: gold positions x 3 prompt conditions, plus closed-book and oracle baselines.
-#    Distractors are either the paper's retrieved passages or random unrelated passages.
+#    Distractors are the paper's retrieved passages (sorted by relevance), the same passages
+#    in a shuffled order, or random unrelated passages.
 # 4. Runs the model (vLLM, or Hugging Face transformers as a fallback) and saves every output.
 # 5. Scores the outputs, computes paired bootstrap CIs, applies the pre-registered decision rules.
 # 6. Draws the main figure and exports a sample for manual checking.
@@ -42,13 +43,25 @@ Q_START = int(E("LIM_QSTART", "0"))
 Q_END = int(E("LIM_QEND")) if E("LIM_QEND") else None
 
 NUM_DOCS = int(E("LIM_NDOCS", "20"))                 # 10, 20 or 30 documents in the context
-DISTRACTORS = E("LIM_DISTRACTORS", "retrieved")      # "retrieved" (the paper's) or "random" (unrelated passages)
+DISTRACTORS = E("LIM_DISTRACTORS", "retrieved")      # "retrieved" (the paper's, sorted by relevance) | "shuffled" (same passages, random order) | "random" (unrelated)
 CONDITIONS = E("LIM_CONDITIONS", "direct,cite_first,answer_first").split(",")
-RUN_BASELINES = True                                 # closed-book (no documents) and oracle (gold document only)
+RUN_BASELINES = E("LIM_BASELINES", "True") == "True"  # closed-book (no documents) and oracle (gold document only)
 POSITIONS_BY_N = {10: [0, 4, 9], 20: [0, 4, 9, 14, 19], 30: [0, 4, 9, 14, 19, 24, 29]}
 POSITIONS = POSITIONS_BY_N[NUM_DOCS]                 # 0-based index of the gold document (the paper's files)
 
-MAX_NEW_TOKENS = 100                                 # same as the original paper's scripts
+# Number experiment: "10,20" exchanges the NUMBERS printed on the 10th and 20th documents; the documents do not move.
+# Only these two gold positions are run, without baselines. Use a separate LIM_WORK; analysis: analyze_labels.py
+LABEL_SWAP = [int(x) for x in E("LIM_SWAP_LABELS", "").split(",") if x]
+RUN_POSITIONS = [x - 1 for x in LABEL_SWAP] or POSITIONS
+assert not LABEL_SWAP or (len(set(LABEL_SWAP)) == 2 and set(RUN_POSITIONS) <= set(POSITIONS))
+if LABEL_SWAP:
+    RUN_BASELINES = False
+
+def label(i):
+    """Number printed on the document at 0-based index i."""
+    return LABEL_SWAP[1 - LABEL_SWAP.index(i + 1)] if i + 1 in LABEL_SWAP else i + 1
+
+MAX_NEW_TOKENS = int(E("LIM_MAX_NEW", "100"))        # 100 = the paper's scripts (round 1); 300 in round 2. Use a new LIM_WORK when you change it
 DTYPE = E("LIM_DTYPE", "float16")                    # "bfloat16" on A30/3090/A40; "float16" on Kaggle T4
 MAX_MODEL_LEN = 8192                                 # prompts: about 3k tokens (20 docs), 4.5k (30 docs)
 ENFORCE_EAGER = E("LIM_EAGER", "False") == "True"    # True if vLLM crashes while capturing CUDA graphs
@@ -76,7 +89,7 @@ for d in (RESULTS_DIR, FIG_DIR, REVIEW_DIR):
 
 MODE = "pilot" if PILOT else "main"
 MOCK_TAG = "__MOCK" if BACKEND == "mock" else ""
-SETTING = f"{NUM_DOCS}docs-{DISTRACTORS}"
+SETTING = f"{NUM_DOCS}docs-{DISTRACTORS}" + (f"-swap{LABEL_SWAP[0]}-{LABEL_SWAP[1]}" if LABEL_SWAP else "")
 RUN_NAME = f"{MODEL_ID.split('/')[-1]}__{SETTING}__{MODE}{MOCK_TAG}"
 OUT_PATH = os.path.join(RESULTS_DIR, RUN_NAME + ".jsonl")
 print("run:", RUN_NAME, "| backend:", BACKEND, "| dtype:", DTYPE, "| inference:", RUN_INFERENCE)
@@ -186,6 +199,15 @@ if DISTRACTORS == "random":
             seen.add(c["id"])
         random_distractors[q] = chosen
     print("random distractors built: none from the same question, none containing an answer (whole tokens)")
+elif DISTRACTORS == "shuffled":
+    # Round 2: the SAME retrieved passages, but not sorted by relevance. One fixed order per question,
+    # identical for every position, prompt and model, so again only the gold document moves.
+    for q, d in enumerate(ref):
+        docs_q = [c for c in d["ctxs"] if not c["isgold"]]
+        random.Random(SAMPLE_SEED * 200_003 + q).shuffle(docs_q)
+        random_distractors[q] = docs_q
+        assert sorted(c["id"] for c in docs_q) == sorted(c["id"] for c in d["ctxs"] if not c["isgold"])
+    print("shuffled distractors: same passages as retrieved, new fixed order per question")
 elif DISTRACTORS != "retrieved":
     raise ValueError(DISTRACTORS)
 
@@ -216,11 +238,15 @@ FORMAT = {
                    "Use exactly this format:\nDocument: [number]\nAnswer: <answer>"),
     "answer_first": ("First write the answer, then write the number of the document that contains the answer. "
                      "Use exactly this format:\nAnswer: <answer>\nDocument: [number]"),
+    # The fix we test (not in the default runs; analysis: analyze_top3.py): do not commit to one document at once
+    "cite_top3": ("First write the numbers of the three documents that are most likely to contain the answer, "
+                  "the most likely first, then write the answer. "
+                  "Use exactly this format:\nDocuments: [number], [number], [number]\nAnswer: <answer>"),
 }
-CITE_CONDS = ("cite_first", "answer_first")
+CITE_CONDS = ("cite_first", "answer_first", "cite_top3")
 
 def format_docs(ctxs):
-    return "\n".join(f"Document [{i+1}](Title: {c['title']}) {c['text']}" for i, c in enumerate(ctxs))
+    return "\n".join(f"Document [{label(i)}](Title: {c['title']}) {c['text']}" for i, c in enumerate(ctxs))
 
 def build_prompt(cond, qid, gold_index=None):
     """Everything except the last instruction is identical across conditions."""
@@ -232,25 +258,25 @@ def build_prompt(cond, qid, gold_index=None):
 
 # Check 1: our "direct" and "oracle" prompts are exactly the paper's prompts.
 for qid in QIDS[:20]:
-    for g in POSITIONS:
+    for g in ([] if LABEL_SWAP else POSITIONS):
         docs = [Document.from_dict(c) for c in ctxs_for(qid, g)]
         assert build_prompt("direct", qid, g) == get_qa_prompt(questions[qid], docs, False, False)
     odocs = [Document.from_dict(c) for c in oracle[qid]["ctxs"]]
     assert build_prompt("oracle", qid) == get_qa_prompt(questions[qid], odocs, False, False)
 # Check 2: the conditions differ only after "Question: ...".
 q0 = QIDS[0]
-mid = POSITIONS[len(POSITIONS) // 2]
+mid = RUN_POSITIONS[len(RUN_POSITIONS) // 2]
 heads = {c: build_prompt(c, q0, mid).rsplit("\nQuestion: ", 1)[0] for c in CONDITIONS}
 assert len(set(heads.values())) == 1
-# Check 3: the gold document is printed as "Document [k]" with k = gold index + 1, once.
-for g in POSITIONS:
+# Check 3: the gold document is printed as "Document [k]" with k = gold index + 1 (or the exchanged number), once.
+for g in RUN_POSITIONS:
     gd = gold_doc[q0]
     p = build_prompt("direct", q0, g)
-    assert f"Document [{g+1}](Title: {gd['title']}) {gd['text']}" in p and p.count(gd["text"]) == 1
+    assert f"Document [{label(g)}](Title: {gd['title']}) {gd['text']}" in p and p.count(gd["text"]) == 1
 
 jobs = []
 for qid in QIDS:                       # grouped by question: lets vLLM reuse the shared prefix
-    for g in POSITIONS:
+    for g in RUN_POSITIONS:
         for cond in CONDITIONS:
             jobs.append({"key": f"{qid}|{g}|{cond}", "qid": qid, "gold_index": g, "cond": cond})
     if RUN_BASELINES:
@@ -283,8 +309,8 @@ for j in jobs:
     j["chat_text"] = to_chat_text(j["prompt"])
     j["n_prompt_tokens"] = (len(tokenizer(j["chat_text"], add_special_tokens=False).input_ids)
                             if tokenizer is not None else round(len(j["prompt"].split()) * 1.33))
-lens = [j["n_prompt_tokens"] for j in jobs if j["cond"] == "direct"]
-print(f"prompt tokens (direct): mean {sum(lens)/len(lens):.0f}, max {max(lens)}"
+lens = [j["n_prompt_tokens"] for j in jobs if j["cond"] == CONDITIONS[0]]
+print(f"prompt tokens ({CONDITIONS[0]}): mean {sum(lens)/len(lens):.0f}, max {max(lens)}"
       + ("" if tokenizer else "  [approximate: no tokenizer loaded]"))
 assert max(j["n_prompt_tokens"] for j in jobs) + MAX_NEW_TOKENS <= MAX_MODEL_LEN
 
@@ -297,6 +323,7 @@ def make_generator():
         sp = SamplingParams(temperature=0.0, max_tokens=MAX_NEW_TOKENS)
         def gen(batch):
             outs = llm.generate([j["chat_text"] for j in batch], sp, use_tqdm=True)
+            gen.truncated = [o.outputs[0].finish_reason == "length" for o in outs]
             return [o.outputs[0].text for o in outs]
         return gen
     if BACKEND == "hf":
@@ -308,6 +335,9 @@ def make_generator():
         def gen(batch):
             order = sorted(range(len(batch)), key=lambda i: batch[i]["n_prompt_tokens"])
             out = [None] * len(batch)
+            eos = model.generation_config.eos_token_id
+            eos = set(eos if isinstance(eos, list) else [eos])
+            gen.truncated = [None] * len(batch)
             for s in range(0, len(order), HF_BATCH_SIZE):
                 idx = order[s:s + HF_BATCH_SIZE]
                 enc = tokenizer([batch[i]["chat_text"] for i in idx], return_tensors="pt",
@@ -318,6 +348,7 @@ def make_generator():
                                              pad_token_id=tokenizer.pad_token_id)
                 for i, row in zip(idx, gen_ids[:, enc["input_ids"].shape[1]:]):
                     out[i] = tokenizer.decode(row, skip_special_tokens=True)
+                    gen.truncated[i] = not (eos & set(row.tolist()))
             return out
         return gen
     if BACKEND == "mock":
@@ -336,12 +367,16 @@ def make_generator():
                 pc = {"closedbook": .35, "oracle": .85}.get(j["cond"]) or p_correct(j)
                 ok = u(j["key"], "a") < pc
                 ans = gold if ok else "unknown"
-                if j["cond"] in CITE_CONDS:
+                if j["cond"] == "cite_top3":
+                    g3 = j["gold_index"] + 1 if ok else (j["gold_index"] + 1) % NUM_DOCS + 1
+                    res.append(f"Documents: [{g3 % NUM_DOCS + 1}], [{g3}], [{(g3 + 1) % NUM_DOCS + 1}]\nAnswer: {ans}")
+                elif j["cond"] in CITE_CONDS:
                     cited = j["gold_index"] + 1 if (ok or u(j["key"], "b") < .3) else int(u(j["key"], "c") * NUM_DOCS) + 1
                     res.append(f"Document: [{cited}]\nAnswer: {ans}" if j["cond"] == "cite_first"
                                else f"Answer: {ans}\nDocument: [{cited}]")
                 else:
                     res.append(ans)
+            gen.truncated = [False] * len(batch)
             return res
         return gen
     raise ValueError(BACKEND)
@@ -353,7 +388,10 @@ import datetime
 done = set()
 if os.path.exists(OUT_PATH):
     with open(OUT_PATH) as f:
-        done = {json.loads(line)["key"] for line in f}
+        old = [json.loads(line) for line in f]
+    done = {r["key"] for r in old}
+    if RUN_INFERENCE:   # never mix two output limits in one file (round 1 files have no such field: 100)
+        assert {r.get("max_new_tokens", 100) for r in old} <= {MAX_NEW_TOKENS}, "other token limit in this file: use a new LIM_WORK"
 todo = [j for j in jobs if j["key"] not in done] if RUN_INFERENCE else []
 print(f"{len(done)} already done, {len(todo)} to run")
 
@@ -384,12 +422,14 @@ if todo:
         chunk = todo[s:s + CHUNK_SIZE]
         outs = generate(chunk)
         with open(OUT_PATH, "a") as f:
-            for j, o in zip(chunk, outs):
+            for j, o, cut in zip(chunk, outs, generate.truncated):
                 f.write(json.dumps({
                     "key": j["key"], "qid": j["qid"], "gold_index": j["gold_index"], "cond": j["cond"],
                     "model": MODEL_ID, "num_docs": NUM_DOCS, "distractors": DISTRACTORS, "backend": BACKEND,
                     "n_prompt_tokens": j["n_prompt_tokens"],
                     "prompt_sha1": hashlib.sha1(j["prompt"].encode()).hexdigest(),
+                    "max_new_tokens": MAX_NEW_TOKENS, "truncated": cut,
+                    **({"gold_label": label(j["gold_index"])} if LABEL_SWAP else {}),
                     "output": o, "time": datetime.datetime.now().isoformat(timespec="seconds"),
                 }) + "\n")
         n = s + len(chunk)
@@ -404,7 +444,15 @@ import re
 THINK = re.compile(r"<think>.*?</think>", re.S)
 ANS_LINE = re.compile(r"^\W*answer\W*:\s*(.*)$", re.I)
 DOC_LINE = re.compile(r"^\W*document\W*:?\s*\[?\s*(\d+)", re.I)
-DOC_ANY = re.compile(r"document\s*\[?\s*(\d+)\s*\]?", re.I)
+DOC_ANY = re.compile(r"document\s*:?\s*\[?\s*(\d+)\s*\]?", re.I)
+# a citation field at the end of a line ("Paris. Document: [5]", "Paris (Document [5])", "... Document: [1], [2], [3], [17]"):
+# not part of the answer; the whole trailing list is removed. Citation credit: the first cited number counts.
+# Policy: a free-prose declaration without the word "document" right before the number ("The document that contains
+# the answer is [5].") is NOT parsed as a citation and stays in the answer text.
+INLINE_DOC = re.compile(r"\s*\(?\s*\**\s*documents?\s*\**\s*:?\s*\**\s*\[?\s*\d+\s*\]?(?:\s*(?:,|;|&|and)?\s*\[?\s*\d+\s*\]?)*"
+                        r"\s*\**\s*\)?\s*\.?\s*$", re.I)
+
+TOP3_LINE = re.compile(r"^\W*documents?\W*:?\s*(\W*\d.*)$", re.I)
 
 def parse(output, cond):
     text = THINK.sub("", output).strip()
@@ -413,14 +461,24 @@ def parse(output, cond):
         # the paper's rule: only the first line counts
         first = lines[0] if lines else ""
         m = ANS_LINE.match(first)
-        return {"answer": m.group(1).strip().strip("*").strip() if m else first, "cited": None, "format_ok": bool(lines)}
+        if m:
+            first = m.group(1).strip().strip("*").strip()
+            if not first and len(lines) > 1:      # "**Answer:**" alone on its line: the answer is on the next one
+                first = lines[1]
+        return {"answer": first, "cited": None, "format_ok": bool(lines)}
+    if cond == "cite_top3":     # same rules as cite_first, but the document line holds up to three numbers
+        doc = next((i for i, l in enumerate(lines) if TOP3_LINE.match(l)), None)
+        nums = [int(x) for x in re.findall(r"\d+", TOP3_LINE.match(lines[doc]).group(1))][:3] if doc is not None else []
+        a = parse("\n".join(l for i, l in enumerate(lines) if i != doc), "cite_first")["answer"]
+        ok = len(set(nums)) == 3 and any(ANS_LINE.match(l) for l in lines)
+        return {"answer": a, "cited": nums[0] if nums else None, "cited_all": nums, "format_ok": ok}
     answer, cited = None, None
     for i, l in enumerate(lines):
         m = ANS_LINE.match(l)
         if m and answer is None:
-            answer = m.group(1).strip().strip("*").strip()
+            answer = INLINE_DOC.sub("", m.group(1)).strip().strip("*").strip()
             if not answer and i + 1 < len(lines) and not DOC_LINE.match(lines[i + 1]):
-                answer = lines[i + 1]
+                answer = INLINE_DOC.sub("", lines[i + 1]).strip()
         d = DOC_LINE.match(l)
         if d and cited is None:
             cited = int(d.group(1))
@@ -430,7 +488,7 @@ def parse(output, cond):
         cited = int(d.group(1)) if d else None
     if answer is None:  # pre-registered fallback: first line that is not a "Document:" line
         rest = [l for l in lines if not DOC_LINE.match(l)]
-        answer = rest[0] if rest else ""
+        answer = INLINE_DOC.sub("", rest[0]).strip() if rest else ""
     return {"answer": answer, "cited": cited, "format_ok": format_ok}
 
 def score(output, cond, golds, gold_index):
@@ -445,7 +503,10 @@ def score(output, cond, golds, gold_index):
         "format_ok": p["format_ok"], "cited": p["cited"], "cite_correct": None,
     }
     if cond in CITE_CONDS:
-        r["cite_correct"] = float(p["cited"] == gold_index + 1)
+        r["cite_correct"] = float(p["cited"] == gold_index + 1)      # for cite_top3: the FIRST number is right
+    if cond == "cite_top3":
+        r["cited_all"] = p["cited_all"]
+        r["in_top3"] = float(gold_index + 1 in p["cited_all"])
     return r
 
 # Unit tests written by hand: (output, condition, gold answers, gold index) -> expected
@@ -455,6 +516,8 @@ tests = [
     ("The capital is Paris, France.", "direct", G, 4, dict(correct=1, exact=0)),
     ("London\nParis is wrong", "direct", G, 4, dict(correct=0, any_line=1)),      # only the first line counts
     ("Answer: Paris", "direct", G, 4, dict(correct=1, exact=1)),
+    ("**Answer:**  \nThe capital is Paris.", "direct", G, 4, dict(correct=1)),     # answer on the next line
+    ("**Answer:**  \nLondon\n\nParis is wrong", "direct", G, 4, dict(correct=0)),
     ("Document: [5]\nAnswer: Paris", "cite_first", G, 4, dict(correct=1, cited=5, cite_correct=1, format_ok=True)),
     ("Document [12]\nAnswer: Paris", "cite_first", G, 4, dict(cited=12, cite_correct=0, format_ok=True)),
     ("**Document:** [5]\n**Answer:** Paris", "cite_first", G, 4, dict(correct=1, cited=5, format_ok=True)),
@@ -468,6 +531,18 @@ tests = [
     ("It was in 2014.", "direct", ["14"], 0, dict(correct=1, token=0)),      # the paper's substring leniency
     ("**Answer:** Paris\n**Document:** [5]", "answer_first", G, 4, dict(correct=1, exact=1, cited=5)),
     ("Document: [5]\nAnswer: Paris\nDocument [1] also mentions Lyon", "cite_first", G, 4, dict(cited=5, cite_correct=1)),
+    ("Documents: [2], [5], [9]\nAnswer: Paris", "cite_top3", G, 4, dict(correct=1, cited=2, cite_correct=0, in_top3=1, format_ok=True)),
+    ("**Documents:** [5], [2], [9]\n**Answer:**\nParis", "cite_top3", G, 4, dict(correct=1, cite_correct=1, in_top3=1, format_ok=True)),
+    ("Documents: [1], [2], [3], [5]\nAnswer: London", "cite_top3", G, 4, dict(correct=0, in_top3=0)),       # only three count
+    ("Documents: [15], [2], [2]\nAnswer: Paris", "cite_top3", G, 4, dict(correct=1, in_top3=0, format_ok=False)),
+    ("Documents: [5]\nParis", "cite_top3", G, 4, dict(correct=1, in_top3=1, format_ok=False)),
+    # inline citation at the end of the Answer line: parsed as the citation, removed from the answer
+    ("Answer: Paris. Document: [5]", "answer_first", G, 4, dict(correct=1, exact=1, cited=5, cite_correct=1, format_ok=False)),
+    ("Answer: Paris (Document [5])", "answer_first", G, 4, dict(correct=1, exact=1, cited=5, cite_correct=1)),
+    ("Answer: London. Document: [12]", "answer_first", G, 4, dict(correct=0, cited=12, cite_correct=0)),
+    ("Answer: Document 1 says Paris", "cite_first", G, 4, dict(correct=1, cited=1)),   # not at the end: kept
+    # non-ASCII symbol kept by normalize_answer (qid 1946)
+    ("Document: 1\nAnswer: \u20b9 39.97 lakh", "cite_first", ["\u20b9 39.97 lakh"], 0, dict(correct=1, exact=1, cited=1, cite_correct=1, any_line=1)),
 ]
 for out, cond, golds, gi, exp in tests:
     got = score(out, cond, golds, gi)
@@ -476,6 +551,7 @@ for out, cond, golds, gi, exp in tests:
 print(f"{len(tests)} parser/scorer tests passed")
 if E("LIM_ANALYZE", "True") == "False":   # GPU jobs on the cluster stop here; analysis runs once at the end
     raise SystemExit(0)
+assert not LABEL_SWAP, "number experiment: analyse it with analyze_labels.py"
 
 # %%
 # ===== 8. ANALYSIS (all result files of this mode, grouped by setting) =====
@@ -505,7 +581,7 @@ def load_results(dirs, mode, mock):
 df = load_results([RESULTS_DIR] + EXTRA_RESULT_DIRS, MODE, BACKEND == "mock")
 print(df.groupby(["setting", "cond"]).size().unstack(fill_value=0))
 
-ALL_CONDS = ["direct", "cite_first", "answer_first"]
+ALL_CONDS = ["direct", "cite_first", "answer_first", "cite_top3"]
 def setting_info(dm):
     n = int(dm["num_docs"].iloc[0])
     P = [g + 1 for g in POSITIONS_BY_N[n]]
@@ -546,7 +622,7 @@ def decide(est, lo, hi, direction):
         if lo > 0:
             return "SUPPORTED" + (f" (but smaller than {SESOI*100:.0f} points)" if hi < SESOI else "")
         if hi < SESOI:
-            return f"REFUTED (any reduction is smaller than {SESOI*100:.0f} points)"
+            return f"REFUTED (any increase is smaller than {SESOI*100:.0f} points)"
     return "INCONCLUSIVE"
 
 _flags = {NUM_DOCS: flag_title}
@@ -587,6 +663,14 @@ for setting, dm in df.groupby("setting"):
         print(f"Control gap(answer_first) - gap(direct) = {h3[0]:+.3f}  CI [{h3[1]:+.3f}, {h3[2]:+.3f}]")
         res["control"] = r4(h3)
 
+    if {"direct", "cite_first", "cite_top3"} <= set(conds):     # H6: average accuracy over all positions
+        mean_acc = lambda cond: (lambda X, c: np.mean([X[:, c[f"{cond}@{p_}"]].mean() for p_ in P]))
+        print("average accuracy:", {c: round(float(mean_acc(c)(wide.to_numpy(float), {k: i for i, k in enumerate(wide.columns)})), 3) for c in conds})
+        for c in ("cite_first", "direct"):
+            h6 = boot(wide, gap_diff(mean_acc("cite_top3"), mean_acc(c)))
+            print(f"H6 average(cite_top3) - average({c}) = {h6[0]:+.3f}  CI [{h6[1]:+.3f}, {h6[2]:+.3f}] ->", decide(*h6, direction=+1))
+            res[f"H6_vs_{c}"] = r4(h6)
+
     # Robustness: other metrics and subsets (exploratory)
     rob = {}
     for metric in ("exact", "token", "any_line"):
@@ -596,7 +680,7 @@ for setting, dm in df.groupby("setting"):
         rob["closedbook_wrong_n"] = len(cb_wrong)
         if len(cb_wrong) >= 10:   # questions the model cannot answer from memory
             rob["closedbook_wrong_gap"] = {c: r4(boot(wide.loc[cb_wrong], gap(c, P), n=2000)) for c in conds}
-    if dm["distractors"].iloc[0] == "retrieved":
+    if dm["distractors"].iloc[0] in ("retrieved", "shuffled"):
         flags = clean_flags(int(dm["num_docs"].iloc[0]))
         clean = [q for q in wide.index if not flags[q]]   # no distractor contains an answer string
         rob["clean_n"] = len(clean)
@@ -619,9 +703,13 @@ for setting, dm in df.groupby("setting"):
         ct = cites.groupby(["cond", "pos"])[["cite_correct", "format_ok"]].mean().round(3)
         print("citation accuracy and format compliance by position:\n", ct.to_string())
         two = cites.groupby(["cond", "cite_correct", "correct"]).size().unstack(fill_value=0)
-        print("2x2 (rows: cited the gold document?, cols: answer correct?):\n", two.to_string())
+        print("2x2 (rows: cited the gold document (first)?, cols: answer correct?):\n", two.to_string())
         res["citation"] = {f"{k[0]}@{k[1]}": v for k, v in ct["cite_correct"].to_dict().items()}
     print("mean answer length (words):", dm.groupby("cond")["answer_words"].mean().round(2).to_dict())
+    if "truncated" in dm and dm["truncated"].notna().any():
+        cut = dm.assign(truncated=dm["truncated"].astype(float)).groupby("cell")["truncated"].mean().round(3)
+        print("share of answers that reached the token limit:", cut.to_dict())
+        res["truncated"] = cut.to_dict()
     summary[setting] = res
 
 # Comparisons between settings of the same model on the SAME questions (secondary)
@@ -640,6 +728,25 @@ for s_rand in [s for s in summary if s != "comparisons" and s.endswith("random")
         print(f"\nH3 [{s_rand} vs retrieved] gap(direct, random) - gap(direct, retrieved) = {est[0]:+.3f} "
               f"CI [{est[1]:+.3f}, {est[2]:+.3f}] on {n} shared questions -> {dec}")
         summary["comparisons"][f"H3: {s_rand} vs {s_ret}"] = r4(est) + [n, dec]
+# Round 2 (rule written before the round 2 runs). Primacy = accuracy with the gold document first - accuracy
+# with it last. If the relevance order causes the primacy, shuffling must make it smaller (difference < 0).
+def primacy(cond, P, suffix=""):
+    return lambda X, c: X[:, c[f"{cond}@{P[0]}{suffix}"]].mean() - X[:, c[f"{cond}@{P[-1]}{suffix}"]].mean()
+for s_shuf in [s for s in summary if s != "comparisons" and s.endswith("shuffled")]:
+    s_ret = s_shuf.replace("shuffled", "retrieved")
+    if s_ret not in summary:
+        continue
+    wa, wb = (paired_matrix(df[df.setting == s], "correct") for s in (s_shuf, s_ret))
+    both = wa.add_suffix("|A").join(wb.add_suffix("|B"), how="inner")
+    P = summary[s_ret]["P"]
+    for cond in summary[s_shuf]["conds"]:
+        for name, fn in (("primacy", primacy), ("middle gap", gap)):
+            est = boot(both, gap_diff(fn(cond, P, "|A"), fn(cond, P, "|B")))
+            main_test = cond == "direct" and name == "primacy"
+            dec = decide(*est, direction=-1) if main_test else "secondary"
+            print(f"\nH4 [{s_shuf} vs retrieved] {name}({cond}): shuffled - retrieved = {est[0]:+.3f} "
+                  f"CI [{est[1]:+.3f}, {est[2]:+.3f}] on {len(both)} shared questions -> {dec}")
+            summary["comparisons"][f"H4: {name} {cond}: {s_shuf} vs {s_ret}"] = r4(est) + [len(both), dec]
 for s30 in [s for s in summary if s != "comparisons" and "| 30 docs" in s]:
     s20 = s30.replace("30 docs", "20 docs")
     if s20 in summary:
@@ -655,13 +762,17 @@ with open(os.path.join(WORK, f"summary__{MODE}{MOCK_TAG}.json"), "w") as f:
 # ===== 9. MAIN FIGURE =====
 import matplotlib.pyplot as plt
 
-COLORS = {"direct": "#257de0", "cite_first": "#f47230", "answer_first": "#00b894"}
-LABELS = {"direct": "Direct (paper prompt)", "cite_first": "Cite first, then answer", "answer_first": "Answer, then cite"}
+COLORS = {"direct": "#257de0", "cite_first": "#f47230", "answer_first": "#00b894", "cite_top3": "#8e44ad"}
+LABELS = {"direct": "Direct (paper prompt)", "cite_first": "Cite first, then answer", "answer_first": "Answer, then cite", "cite_top3": "Cite top 3, then answer"}
 INK, INK2, GRID = "#191919", "#666666", "#e7e7e7"
 # primary run first, then the other runs of the main model, then the other models
 settings = sorted([s for s in summary if s != "comparisons"],
                   key=lambda s: (not s.startswith(MODEL_ID.split("/")[-1] + " |"), "random" in s, "| 20 docs" not in s, s))
-ncol = min(3, len(settings))
+if len({x.split(" |")[0] for x in settings}) * 2 == len(settings):      # each model has two settings: one row per model
+    settings.sort(key=lambda x: (float(re.search(r"([\d.]+)B", x).group(1)), x))
+    ncol = 2
+else:
+    ncol = min(3, len(settings))
 nrow = -(-len(settings) // ncol)
 fig, axes = plt.subplots(nrow, ncol, figsize=(5.4 * ncol, 3.9 * nrow), sharey=True, squeeze=False,
                          gridspec_kw={"wspace": 0.35, "hspace": 0.55})
@@ -695,7 +806,7 @@ for ax in axes.flat[:len(settings)]:
     for h, l in zip(*ax.get_legend_handles_labels()):
         if l not in labels:
             handles.append(h); labels.append(l)
-fig.legend(handles, labels, loc="lower center", ncol=3, frameon=False, fontsize=9, bbox_to_anchor=(0.5, 0.99))
+fig.legend(handles, labels, loc="lower center", ncol=3 if len(labels) <= 3 or ncol > 1 else 2, frameon=False, fontsize=9, bbox_to_anchor=(0.5, 0.88 + 0.3 / (3.9 * nrow)))
 if BACKEND == "mock":
     fig.suptitle("MOCK DATA - NOT REAL RESULTS", color="#dc3c3d", y=1.07, fontsize=13)
 fig_path = os.path.join(FIG_DIR, f"accuracy_by_position__{MODE}{MOCK_TAG}.png")

@@ -10,9 +10,10 @@
 #   sbatch --export=ALL,LIM_MODEL=Qwen/Qwen3-4B,LIM_PILOT=True job_lim.sh
 set -e
 source ~/envs/lim/bin/activate
+export LD_LIBRARY_PATH=$HOME/envs/lim/syslib:$LD_LIBRARY_PATH   # our compute nodes have no libbz2; we keep a copy there
 export HF_HUB_OFFLINE=1                       # compute nodes may have no internet: use the downloaded models
 export LIM_REPO_DIR=$HOME/lim/lost-in-the-middle
-export LIM_WORK=$HOME/lim/work
+export LIM_WORK=${LIM_WORK:-$HOME/lim/work}
 export LIM_DTYPE=${LIM_DTYPE:-bfloat16}
 export LIM_ANALYZE=False                      # the analysis runs once at the end, with job_analyze.sh
 export MPLBACKEND=Agg
